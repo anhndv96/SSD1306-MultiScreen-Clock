@@ -42,6 +42,7 @@ static const char *TAG = "MY_CLOCK_MAIN";
 #define FLIP_TIME   0.5f
 #define FRAME_PERIOD_MS (1000 / TARGET_FPS) // Approx. 16 milliseconds for 60 FPS
 #define TOTAL_FRAMES ((int)(TARGET_FPS * FLIP_TIME))
+#define COMPOSITOR_IDLE_TIMEOUT_TICKS 50
 #define MAX_SCREENS 6
 #define MAX_LAYERS 6
 
@@ -121,13 +122,24 @@ void load_theme(void *arg) {
 }
 
 
-uint8_t main_clock_render_buffers[MAX_SCREENS][1024];
-uint8_t back_buffer[MAX_SCREENS][1024];
-TaskHandle_t compositor_task_handle[6];
-TaskHandle_t spi_dma_task_handle;
+typedef struct {
+    uint8_t buf[2][1024];
+    uint8_t *front;
+    uint8_t *back;
+    portMUX_TYPE mux;
+
+    void swapBuffer()
+    {
+        taskENTER_CRITICAL(&mux);
+        uint8_t *tmp = front;
+        front = back;
+        back  = tmp;
+        taskEXIT_CRITICAL(&mux);
+    }
+}dbuf_t;
 
 typedef struct {
-    uint8_t *buffer;
+    dbuf_t *buffer;
     uint8_t bufferType;
     uint8_t pageStart;
     uint8_t pageEnd;
@@ -146,6 +158,10 @@ typedef struct {
     app_slot_t apps[MAX_LAYERS];
 } screen_state_t;
 
+dbuf_t main_clock_render_buffers[MAX_SCREENS];
+uint8_t back_buffer[MAX_SCREENS][1024];
+TaskHandle_t compositor_task_handle[6];
+TaskHandle_t spi_dma_task_handle;
 static screen_state_t blend_pool[MAX_SCREENS];
 
 bool app_register_display(int screen, uint8_t z_index, uint8_t blend_mode, render_buffer fb)
@@ -163,7 +179,7 @@ bool app_register_display(int screen, uint8_t z_index, uint8_t blend_mode, rende
 }
 bool app_deregister_display(int screen, uint8_t z_index)
 {
-    if (z_index < 0 || z_index >= MAX_LAYERS)
+    if (z_index >= MAX_LAYERS)
         return false;
     screen_state_t *pool = &blend_pool[screen];
     if (pool->apps[z_index].visible)
@@ -177,26 +193,29 @@ bool app_deregister_display(int screen, uint8_t z_index)
 void clock_digit_anim_render_task(void *arg) {
     int myScreen = *(int *)arg;
     render_buffer buf;
-    buf.buffer = main_clock_render_buffers[myScreen];
+    buf.buffer = &main_clock_render_buffers[myScreen];
     buf.bufferType = BUFFER_TYPE_FULL;
     app_register_display(myScreen,0,BLEND_MODE_OVERWRITE,buf);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     int preDigit = -1;
     int currentDigit;
+    TickType_t xLastDigitTime = xTaskGetTickCount();
     while (1) {
-        TickType_t xLastDigitTime = xTaskGetTickCount();
+        
         currentDigit = esp_random() % 10;
 
         if(preDigit != -1)
         {
+            TickType_t xLastFrameTime = xTaskGetTickCount();
             for (int i = 0; i < TOTAL_FRAMES; i++)
             {
-                TickType_t xLastFrameTime = xTaskGetTickCount();
+                
                 float t = (float)i / (TOTAL_FRAMES - 1);
 
                 //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-                render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], main_clock_render_buffers[myScreen], t);
+                render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], main_clock_render_buffers[myScreen].back, t);
                 //xSemaphoreGive(frame_mutex);
+                main_clock_render_buffers[myScreen].swapBuffer();
                 xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
                 vTaskDelayUntil(&xLastFrameTime, pdMS_TO_TICKS(FRAME_PERIOD_MS));
             }
@@ -204,8 +223,9 @@ void clock_digit_anim_render_task(void *arg) {
         else
         {
             //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-            memcpy(main_clock_render_buffers[myScreen], shared_main_digits_frame[currentDigit], 1024);
+            memcpy(main_clock_render_buffers[myScreen].back, shared_main_digits_frame[currentDigit], 1024);
             //xSemaphoreGive(frame_mutex);
+            main_clock_render_buffers[myScreen].swapBuffer();
             xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
         }
         preDigit = currentDigit;
@@ -230,12 +250,12 @@ void blend_buffer(int screen)
             
             if(apps[layer].blendMode == BLEND_MODE_OVERWRITE)
             {
-                memcpy(back_buffer[screen],apps[layer].framebuffer.buffer, 1024);
+                memcpy(back_buffer[screen],apps[layer].framebuffer.buffer->front, 1024);
             }
             else if (apps[layer].blendMode == BLEND_MODE_BLEND)
             {
                 uint32_t *d = (uint32_t *)back_buffer[screen];
-                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer;
+                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer->front;
 
                 for (int i = 0; i < 1024/4; i++)
                     d[i] |= s[i];
@@ -243,7 +263,7 @@ void blend_buffer(int screen)
             else //mode invert
             {
                 uint32_t *d = (uint32_t *)back_buffer[screen];
-                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer;
+                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer->front;
 
                 for (int i = 0; i < 1024/4; i++)
                     d[i] ^= s[i];
@@ -257,7 +277,7 @@ void blend_buffer(int screen)
 
             for (int p = apps[layer].framebuffer.pageStart; p < apps[layer].framebuffer.pageEnd; p++) {
                 uint8_t *d = dst + p * 128 + apps[layer].framebuffer.xStart;
-                const uint8_t *s = apps[layer].framebuffer.buffer + (p - apps[layer].framebuffer.pageStart) * w;
+                const uint8_t *s = apps[layer].framebuffer.buffer->front + (p - apps[layer].framebuffer.pageStart) * w;
                 if(apps[layer].blendMode == BLEND_MODE_OVERWRITE)
                 {
                     memcpy(d,s, w);
@@ -287,14 +307,46 @@ void blend_buffer(int screen)
 void compositor_main_task(void *arg)
 {
     int myScreen = *(int *)arg;
-    uint32_t notify;
+    
+    TickType_t last_activity = 0;
+    TickType_t last_wake     = 0;
+    bool running = false;
     while(1)
     {
-        xTaskNotifyWait(0, 0xFFFFFFFF, &notify, portMAX_DELAY);
+        uint32_t notify;
+        BaseType_t got_notify;
 
+        if (!running) {
+            // IDLE: ngủ cho tới khi có notify
+            xTaskNotifyWait(0, UINT32_MAX, &notify, portMAX_DELAY);
+            running = true;
+            last_activity = xTaskGetTickCount();
+            last_wake = last_activity;
+        }
+        // RUNNING
+        got_notify = xTaskNotifyWait(
+            0,
+            UINT32_MAX,
+            &notify,
+            0   // không block
+        );
+
+        if (got_notify) {
+            last_activity = xTaskGetTickCount();
+        }
+
+        // blend đúng 120fps
         blend_buffer(myScreen);
 
         xTaskNotify(spi_dma_task_handle, (1 << myScreen), eSetBits);
+
+        vTaskDelayUntil(&last_wake, FRAME_PERIOD_MS);
+
+        // kiểm tra idle
+        if ((xTaskGetTickCount() - last_activity) > COMPOSITOR_IDLE_TIMEOUT_TICKS) {
+            running = false;
+        }
+ 
     }
     vTaskDelete(NULL); 
 }
@@ -351,7 +403,7 @@ extern "C" void app_main(void) {
         .address_bits = 0,
         .dummy_bits = 0,
         .mode = 0, 
-        .clock_speed_hz = 20000000, // 10 MHz clock speed
+        .clock_speed_hz = 40000000, // 10 MHz clock speed
         .spics_io_num = -1, 
         .queue_size = 7, 
     };
@@ -422,6 +474,12 @@ extern "C" void app_main(void) {
         OLED_SECOND_1,
         OLED_SECOND_2
     };
+
+    for (int i = 0; i < MAX_SCREENS; i++) {
+        main_clock_render_buffers[i].front = main_clock_render_buffers[i].buf[0];
+        main_clock_render_buffers[i].back  = main_clock_render_buffers[i].buf[1];
+        main_clock_render_buffers[i].mux   = portMUX_INITIALIZER_UNLOCKED;
+    }
 
     xTaskCreate(spi_send_dma_task, "spisenddma1", 4096, NULL, 6, &spi_dma_task_handle);
 
