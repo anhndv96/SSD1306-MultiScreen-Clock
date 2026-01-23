@@ -42,14 +42,26 @@ static const char *TAG = "MY_CLOCK_MAIN";
 #define FLIP_TIME   0.5f
 #define FRAME_PERIOD_MS (1000 / TARGET_FPS) // Approx. 16 milliseconds for 60 FPS
 #define TOTAL_FRAMES ((int)(TARGET_FPS * FLIP_TIME))
+#define MAX_SCREENS 6
+#define MAX_LAYERS 6
 
 // Global instance of the driver
-SSD1306 OLED_HOUR1;
-SSD1306 OLED_HOUR2;
-SSD1306 OLED_MINUTE1;
-SSD1306 OLED_MINUTE2;
-SSD1306 OLED_SECOND1;
-SSD1306 OLED_SECOND2;
+#define OLED_HOUR_1 0
+#define OLED_HOUR_2 1
+#define OLED_MINUTE_1 2
+#define OLED_MINUTE_2 3
+#define OLED_SECOND_1 4
+#define OLED_SECOND_2 5
+
+#define BLEND_MODE_BLEND 0
+#define BLEND_MODE_OVERWRITE 1
+#define BLEND_MODE_INVERT 2
+
+#define BUFFER_TYPE_FULL 1
+#define BUFFER_TYPE_AREA 2
+
+// Global instance of the driver
+SSD1306 OLED_SCREENS[MAX_SCREENS];
 
 // --- SPIFFS Initialization Function ---
 void init_spiffs() {
@@ -108,13 +120,69 @@ void load_theme(void *arg) {
     vTaskDelete(NULL);
 }
 
-void oled_display_task(void *arg) {
-    SSD1306 *oled = (SSD1306 *)arg;
-    /* ⏸ Chờ frame mới */
+
+uint8_t main_clock_render_buffers[MAX_SCREENS][1024];
+uint8_t back_buffer[MAX_SCREENS][1024];
+TaskHandle_t compositor_task_handle[6];
+TaskHandle_t spi_dma_task_handle;
+
+typedef struct {
+    uint8_t *buffer;
+    uint8_t bufferType;
+    uint8_t pageStart;
+    uint8_t pageEnd;
+    uint8_t xStart;
+    uint8_t xEnd;
+    uint16_t size;
+}render_buffer;
+
+typedef struct {
+    bool visible;
+    uint8_t blendMode;
+    render_buffer framebuffer;   // buffer render app cho screen này
+} app_slot_t;
+
+typedef struct {
+    app_slot_t apps[MAX_LAYERS];
+} screen_state_t;
+
+static screen_state_t blend_pool[MAX_SCREENS];
+
+bool app_register_display(int screen, uint8_t z_index, uint8_t blend_mode, render_buffer fb)
+{
+    if (z_index < 0 || z_index >= MAX_LAYERS)
+        return false;
+    screen_state_t *pool = &blend_pool[screen];
+    if (pool->apps[z_index].visible)
+        return false;
+
+    pool->apps[z_index].framebuffer = fb;
+    pool->apps[z_index].blendMode = blend_mode;
+    pool->apps[z_index].visible = true;
+    return true;
+}
+bool app_deregister_display(int screen, uint8_t z_index)
+{
+    if (z_index < 0 || z_index >= MAX_LAYERS)
+        return false;
+    screen_state_t *pool = &blend_pool[screen];
+    if (pool->apps[z_index].visible)
+        return false;
+
+    pool->apps[z_index].visible = false;
+    return true;
+}
+
+
+void clock_digit_anim_render_task(void *arg) {
+    int myScreen = *(int *)arg;
+    render_buffer buf;
+    buf.buffer = main_clock_render_buffers[myScreen];
+    buf.bufferType = BUFFER_TYPE_FULL;
+    app_register_display(myScreen,0,BLEND_MODE_OVERWRITE,buf);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     int preDigit = -1;
     int currentDigit;
-
     while (1) {
         TickType_t xLastDigitTime = xTaskGetTickCount();
         currentDigit = esp_random() % 10;
@@ -127,33 +195,136 @@ void oled_display_task(void *arg) {
                 float t = (float)i / (TOTAL_FRAMES - 1);
 
                 //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-                render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], oled->buffer(), t);
+                render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], main_clock_render_buffers[myScreen], t);
                 //xSemaphoreGive(frame_mutex);
-
-                xSemaphoreTake(spi_mutex, portMAX_DELAY);
-                oled->display();
-                xSemaphoreGive(spi_mutex);
-
+                xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
                 vTaskDelayUntil(&xLastFrameTime, pdMS_TO_TICKS(FRAME_PERIOD_MS));
             }
         }
         else
         {
             //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-            memcpy(oled->buffer(), shared_main_digits_frame[currentDigit], 1024);
+            memcpy(main_clock_render_buffers[myScreen], shared_main_digits_frame[currentDigit], 1024);
             //xSemaphoreGive(frame_mutex);
-
-            xSemaphoreTake(spi_mutex, portMAX_DELAY);
-            oled->display();
-            xSemaphoreGive(spi_mutex);
+            xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
         }
         preDigit = currentDigit;
-        
-
         vTaskDelayUntil(&xLastDigitTime, pdMS_TO_TICKS(1000));
     }
     vTaskDelete(NULL);
 }
+
+void blend_buffer(int screen)
+{
+    int layer = 0;
+    app_slot_t *apps = blend_pool[screen].apps;
+
+    //blend other layers
+    while(layer < MAX_LAYERS)
+    {
+        while (layer < MAX_LAYERS && apps[layer].visible == false){
+            layer++;
+        }
+        if (apps[layer].framebuffer.bufferType == BUFFER_TYPE_FULL)
+        {
+            
+            if(apps[layer].blendMode == BLEND_MODE_OVERWRITE)
+            {
+                memcpy(back_buffer[screen],apps[layer].framebuffer.buffer, 1024);
+            }
+            else if (apps[layer].blendMode == BLEND_MODE_BLEND)
+            {
+                uint32_t *d = (uint32_t *)back_buffer[screen];
+                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer;
+
+                for (int i = 0; i < 1024/4; i++)
+                    d[i] |= s[i];
+            }
+            else //mode invert
+            {
+                uint32_t *d = (uint32_t *)back_buffer[screen];
+                uint32_t *s = (uint32_t *)apps[layer].framebuffer.buffer;
+
+                for (int i = 0; i < 1024/4; i++)
+                    d[i] ^= s[i];
+            }
+        }
+        else  //BUFFER AREA
+        {
+            uint8_t *dst = back_buffer[screen];
+
+            int w = apps[layer].framebuffer.xEnd - apps[layer].framebuffer.xStart;
+
+            for (int p = apps[layer].framebuffer.pageStart; p < apps[layer].framebuffer.pageEnd; p++) {
+                uint8_t *d = dst + p * 128 + apps[layer].framebuffer.xStart;
+                const uint8_t *s = apps[layer].framebuffer.buffer + (p - apps[layer].framebuffer.pageStart) * w;
+                if(apps[layer].blendMode == BLEND_MODE_OVERWRITE)
+                {
+                    memcpy(d,s, w);
+                }
+                else if (apps[layer].blendMode == BLEND_MODE_BLEND)
+                {
+                    for (int i = 0; i < w; i++) {
+                        d[i] |= s[i];
+                    }
+                }
+                else //mode invert
+                {
+                    for (int i = 0; i < w; i++) {
+                        d[i] ^= s[i];
+                    }
+                }
+                
+            }
+
+        }
+        
+        layer++; 
+    }
+    //main_clock_render_buffers
+}
+
+void compositor_main_task(void *arg)
+{
+    int myScreen = *(int *)arg;
+    uint32_t notify;
+    while(1)
+    {
+        xTaskNotifyWait(0, 0xFFFFFFFF, &notify, portMAX_DELAY);
+
+        blend_buffer(myScreen);
+
+        xTaskNotify(spi_dma_task_handle, (1 << myScreen), eSetBits);
+    }
+    vTaskDelete(NULL); 
+}
+
+void spi_send_dma_task(void *arg)
+{
+    int targetScreen = 0;
+    uint32_t notify_bits;
+    uint32_t pending_mask = 0;
+    while (1)
+    {
+        xTaskNotifyWait(0, 0xFFFFFFFF, &notify_bits, portMAX_DELAY);
+
+        pending_mask |= notify_bits;
+
+        while (pending_mask != 0)
+        {
+            if (pending_mask & (1 << targetScreen))
+            {
+                pending_mask &= ~(1 << targetScreen); // clear the bits
+                memcpy(OLED_SCREENS[targetScreen].buffer(), back_buffer[targetScreen],1024);
+
+                OLED_SCREENS[targetScreen].display();
+            }
+            targetScreen = (targetScreen + 1) % MAX_SCREENS;
+        }
+    }
+    vTaskDelete(NULL); 
+}
+
 // Application entry point for ESP-IDF
 extern "C" void app_main(void) {
     // ---------------------------------------------------------------------
@@ -180,7 +351,7 @@ extern "C" void app_main(void) {
         .address_bits = 0,
         .dummy_bits = 0,
         .mode = 0, 
-        .clock_speed_hz = 10000000, // 10 MHz clock speed
+        .clock_speed_hz = 20000000, // 10 MHz clock speed
         .spics_io_num = -1, 
         .queue_size = 7, 
     };
@@ -216,12 +387,12 @@ extern "C" void app_main(void) {
     gpio_set_level((gpio_num_t)OLED_RST_PIN, 1);
 
     /*INIT THE 6 SCREENS*/
-    OLED_HOUR1.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_1);
-    OLED_HOUR2.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_2);
-    OLED_MINUTE1.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_1);
-    OLED_MINUTE2.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_2);
-    OLED_SECOND1.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_1);
-    OLED_SECOND2.init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_2);
+    OLED_SCREENS[OLED_HOUR_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_1);
+    OLED_SCREENS[OLED_HOUR_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_2);
+    OLED_SCREENS[OLED_MINUTE_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_1);
+    OLED_SCREENS[OLED_MINUTE_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_2);
+    OLED_SCREENS[OLED_SECOND_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_1);
+    OLED_SCREENS[OLED_SECOND_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_2);
 
     /*INIT SPIFFS*/
     init_spiffs();
@@ -233,25 +404,43 @@ extern "C" void app_main(void) {
     // PART 2: Video Playback Execution
     // ---------------------------------------------------------------------
 
-    OLED_HOUR1.setBrightness(20);
-    OLED_HOUR2.setBrightness(20);
-    OLED_MINUTE1.setBrightness(20);
-    OLED_MINUTE2.setBrightness(20);
-    OLED_SECOND1.setBrightness(20);
-    OLED_SECOND2.setBrightness(20);
+    OLED_SCREENS[OLED_HOUR_1].setBrightness(0);
+    OLED_SCREENS[OLED_HOUR_2].setBrightness(0);
+    OLED_SCREENS[OLED_MINUTE_1].setBrightness(0);
+    OLED_SCREENS[OLED_MINUTE_2].setBrightness(0);
+    OLED_SCREENS[OLED_SECOND_1].setBrightness(0);
+    OLED_SCREENS[OLED_SECOND_2].setBrightness(0);
 
     // Play the video stream without loading the whole file into RAM
     spi_mutex = xSemaphoreCreateMutex();
 
-    xTaskCreate(oled_display_task, "disp1", 4096, &OLED_HOUR1, 5, &display_task_handles[0]);
-    xTaskCreate(oled_display_task, "disp2", 4096, &OLED_HOUR2, 5, &display_task_handles[1]);
-    xTaskCreate(oled_display_task, "disp3", 4096, &OLED_MINUTE1, 5, &display_task_handles[2]);
-    xTaskCreate(oled_display_task, "disp4", 4096, &OLED_MINUTE2, 5, &display_task_handles[3]);
-    xTaskCreate(oled_display_task, "disp5", 4096, &OLED_SECOND1, 5, &display_task_handles[4]);
-    xTaskCreate(oled_display_task, "disp6", 4096, &OLED_SECOND2, 5, &display_task_handles[5]);
+    static int screen_ids[6] = {
+        OLED_HOUR_1,
+        OLED_HOUR_2,
+        OLED_MINUTE_1,
+        OLED_MINUTE_2,
+        OLED_SECOND_1,
+        OLED_SECOND_2
+    };
+
+    xTaskCreate(spi_send_dma_task, "spisenddma1", 4096, NULL, 6, &spi_dma_task_handle);
+
+    xTaskCreate(compositor_main_task, "compositor1", 4096, &screen_ids[OLED_HOUR_1], 5, &compositor_task_handle[0]);
+    xTaskCreate(compositor_main_task, "compositor2", 4096, &screen_ids[OLED_HOUR_2], 5, &compositor_task_handle[1]);
+    xTaskCreate(compositor_main_task, "compositor3", 4096, &screen_ids[OLED_MINUTE_1], 5, &compositor_task_handle[2]);
+    xTaskCreate(compositor_main_task, "compositor4", 4096, &screen_ids[OLED_MINUTE_2], 5, &compositor_task_handle[3]);
+    xTaskCreate(compositor_main_task, "compositor5", 4096, &screen_ids[OLED_SECOND_1], 5, &compositor_task_handle[4]);
+    xTaskCreate(compositor_main_task, "compositor6", 4096, &screen_ids[OLED_SECOND_2], 5, &compositor_task_handle[5]);
+
+    xTaskCreate(clock_digit_anim_render_task, "disp1", 4096, &screen_ids[OLED_HOUR_1], 4, &display_task_handles[0]);
+    xTaskCreate(clock_digit_anim_render_task, "disp2", 4096, &screen_ids[OLED_HOUR_2], 4, &display_task_handles[1]);
+    xTaskCreate(clock_digit_anim_render_task, "disp3", 4096, &screen_ids[OLED_MINUTE_1], 4, &display_task_handles[2]);
+    xTaskCreate(clock_digit_anim_render_task, "disp4", 4096, &screen_ids[OLED_MINUTE_2], 4, &display_task_handles[3]);
+    xTaskCreate(clock_digit_anim_render_task, "disp5", 4096, &screen_ids[OLED_SECOND_1], 4, &display_task_handles[4]);
+    xTaskCreate(clock_digit_anim_render_task, "disp6", 4096, &screen_ids[OLED_SECOND_2], 4, &display_task_handles[5]);
     // ...
 
-    xTaskCreate(load_theme, "theme", 8192, NULL, 6, NULL);
+    xTaskCreate(load_theme, "theme", 8192, NULL, 3, NULL);
 
     
 }
