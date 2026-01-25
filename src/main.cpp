@@ -1,5 +1,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -12,8 +13,10 @@
 #include "driver/spi_master.h"
 #include "esp_spiffs.h" 
 #include "rom/ets_sys.h" 
+#include "driver/i2c.h"
 
 #include "ssd1306_spi.h"
+#include "ssd1306_64x32_i2c.h"
 #include "gfx_anim.h"
 
 // --- TAG for ESP_LOG ---
@@ -35,6 +38,17 @@ static const char *TAG = "MY_CLOCK_MAIN";
 #define OLED_CS_PIN_SECOND_1  38  // Chip Select (Will be managed manually here)
 #define OLED_CS_PIN_SECOND_2  15  // Chip Select (Will be managed manually here)
 
+//I2C channel 1
+#define I2C_1_PORT        I2C_NUM_0
+#define I2C_1_SDA         GPIO_NUM_14
+#define I2C_1_SCL         GPIO_NUM_13
+#define I2C_1_FREQ        400000
+
+//I2C channel 1
+#define I2C_2_PORT        I2C_NUM_1
+#define I2C_2_SDA         GPIO_NUM_8
+#define I2C_2_SCL         GPIO_NUM_10
+#define I2C_2_FREQ        400000
 
 
 // --- DISPLAY CONSTANTS ---
@@ -45,6 +59,10 @@ static const char *TAG = "MY_CLOCK_MAIN";
 #define COMPOSITOR_IDLE_TIMEOUT_TICKS 50
 #define MAX_SCREENS 6
 #define MAX_LAYERS 6
+
+//DS3231 RTC MODULE
+#define DS3231_ADDR     0x68
+#define SQW_PIN         GPIO_NUM_1
 
 // Global instance of the driver
 #define OLED_HOUR_1 0
@@ -91,10 +109,12 @@ bool readRawFrame(FILE *f, uint8_t *buf, size_t len)
     return true;
 }
 
-
+static TaskHandle_t clock_main_task_handle;
 TaskHandle_t display_task_handles[6];
+TaskHandle_t snow_task_handles[6];
 static uint8_t shared_main_digits_frame[10][1024];
 static SemaphoreHandle_t spi_mutex;
+static QueueHandle_t sqw_evt_queue;
 
 void load_theme(void *arg) {
     FILE *f = fopen("/spiffs/main_digits.bin", "rb");
@@ -121,7 +141,6 @@ void load_theme(void *arg) {
     vTaskDelete(NULL);
 }
 
-
 typedef struct {
     uint8_t buf[2][1024];
     uint8_t *front;
@@ -137,7 +156,6 @@ typedef struct {
         taskEXIT_CRITICAL(&mux);
     }
 }dbuf_t;
-
 typedef struct {
     dbuf_t *buffer;
     uint8_t bufferType;
@@ -166,7 +184,7 @@ static screen_state_t blend_pool[MAX_SCREENS];
 
 bool app_register_display(int screen, uint8_t z_index, uint8_t blend_mode, render_buffer fb)
 {
-    if (z_index < 0 || z_index >= MAX_LAYERS)
+    if (z_index >= MAX_LAYERS)
         return false;
     screen_state_t *pool = &blend_pool[screen];
     if (pool->apps[z_index].visible)
@@ -189,6 +207,73 @@ bool app_deregister_display(int screen, uint8_t z_index)
     return true;
 }
 
+/*TEST ONLY*/
+#define SNOW_COUNT 48
+typedef struct {
+    int fall;    // vị trí rơi (0..127)
+    int side;    // ngang (0..63)
+    int speed;   // tốc độ rơi
+} snow_t;
+
+dbuf_t snow_render_buffers[MAX_SCREENS];
+
+static inline void set_pixel_rot90(uint8_t *buf, int fall, int side)
+{
+    if (fall < 0 || fall >= 128 || side < 0 || side >= 64) return;
+
+    int x = 127 - fall;   // đảo hướng rơi
+    int y = 63 - side;
+
+    int page = y >> 3;
+    buf[page * 128 + x] |= (1 << (y & 7));
+}
+
+void snow_render_task(void *arg)
+{
+    int myScreen = *(int *)arg;
+    dbuf_t *db = &snow_render_buffers[myScreen];
+
+    render_buffer rb = {
+        .buffer = db,
+        .bufferType = BUFFER_TYPE_FULL
+    };
+
+    app_register_display(myScreen, 3, BLEND_MODE_INVERT, rb);
+
+    snow_t snow[SNOW_COUNT];
+    for (int i = 0; i < SNOW_COUNT; i++) {
+        snow[i].fall  = esp_random() % 128;
+        snow[i].side  = esp_random() % 64;
+        snow[i].speed = 1 + (esp_random() % 3);
+    }
+
+    TickType_t last = xTaskGetTickCount();
+
+    while (1) {
+        memset(db->back, 0, 1024);
+
+        for (int i = 0; i < SNOW_COUNT; i++) {
+            snow[i].fall += snow[i].speed;
+
+            if (snow[i].fall >= 128) {
+                snow[i].fall = 0;
+                snow[i].side = esp_random() % 64;
+                snow[i].speed = 1 + (esp_random() % 3);
+            }
+
+            set_pixel_rot90(db->back, snow[i].fall, snow[i].side);
+        }
+
+        db->swapBuffer();
+        xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
+
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(FRAME_PERIOD_MS)); // ~60 FPS
+    }
+    vTaskDelete(NULL);
+}
+
+
+/*TEST ONLY*/
 
 void clock_digit_anim_render_task(void *arg) {
     int myScreen = *(int *)arg;
@@ -197,39 +282,37 @@ void clock_digit_anim_render_task(void *arg) {
     buf.bufferType = BUFFER_TYPE_FULL;
     app_register_display(myScreen,0,BLEND_MODE_OVERWRITE,buf);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    int preDigit = -1;
-    int currentDigit;
-    TickType_t xLastDigitTime = xTaskGetTickCount();
+    uint32_t  preDigit = -1;
+    uint32_t  currentDigit;
     while (1) {
         
-        currentDigit = esp_random() % 10;
-
-        if(preDigit != -1)
-        {
-            TickType_t xLastFrameTime = xTaskGetTickCount();
-            for (int i = 0; i < TOTAL_FRAMES; i++)
+        if (xTaskNotifyWait(0, UINT32_MAX, &currentDigit, portMAX_DELAY)) {
+            if(preDigit != -1)
             {
-                
-                float t = (float)i / (TOTAL_FRAMES - 1);
+                TickType_t xLastFrameTime = xTaskGetTickCount();
+                for (int i = 0; i < TOTAL_FRAMES; i++)
+                {
+                    
+                    float t = (float)i / (TOTAL_FRAMES - 1);
 
+                    //xSemaphoreTake(frame_mutex, portMAX_DELAY);
+                    render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], main_clock_render_buffers[myScreen].back, t);
+                    //xSemaphoreGive(frame_mutex);
+                    main_clock_render_buffers[myScreen].swapBuffer();
+                    xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
+                    vTaskDelayUntil(&xLastFrameTime, pdMS_TO_TICKS(FRAME_PERIOD_MS));
+                }
+            }
+            else
+            {
                 //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-                render_slide_frame(shared_main_digits_frame[preDigit], shared_main_digits_frame[currentDigit], main_clock_render_buffers[myScreen].back, t);
+                memcpy(main_clock_render_buffers[myScreen].back, shared_main_digits_frame[currentDigit], 1024);
                 //xSemaphoreGive(frame_mutex);
                 main_clock_render_buffers[myScreen].swapBuffer();
                 xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
-                vTaskDelayUntil(&xLastFrameTime, pdMS_TO_TICKS(FRAME_PERIOD_MS));
             }
+            preDigit = currentDigit;
         }
-        else
-        {
-            //xSemaphoreTake(frame_mutex, portMAX_DELAY);
-            memcpy(main_clock_render_buffers[myScreen].back, shared_main_digits_frame[currentDigit], 1024);
-            //xSemaphoreGive(frame_mutex);
-            main_clock_render_buffers[myScreen].swapBuffer();
-            xTaskNotify(compositor_task_handle[myScreen], 1, eNoAction);
-        }
-        preDigit = currentDigit;
-        vTaskDelayUntil(&xLastDigitTime, pdMS_TO_TICKS(1000));
     }
     vTaskDelete(NULL);
 }
@@ -245,6 +328,9 @@ void blend_buffer(int screen)
         while (layer < MAX_LAYERS && apps[layer].visible == false){
             layer++;
         }
+        if (layer == MAX_LAYERS)
+            return;
+        
         if (apps[layer].framebuffer.bufferType == BUFFER_TYPE_FULL)
         {
             
@@ -298,7 +384,6 @@ void blend_buffer(int screen)
             }
 
         }
-        
         layer++; 
     }
     //main_clock_render_buffers
@@ -377,13 +462,191 @@ void spi_send_dma_task(void *arg)
     vTaskDelete(NULL); 
 }
 
-// Application entry point for ESP-IDF
+// ---------------------------------------------------------------------
+//DS3231 REGION
+//This is functions for DS3231 and Clock main app
+// ---------------------------------------------------------------------
+
+static uint8_t bcd2dec(uint8_t v) {
+    return (v >> 4) * 10 + (v & 0x0F);
+}
+
+
+static void ds3231_read_time(uint8_t *h, uint8_t *m, uint8_t *s)
+{
+    uint8_t reg = 0x00;
+    uint8_t data[3];
+
+    i2c_master_write_read_device(
+        I2C_1_PORT,
+        DS3231_ADDR,
+        &reg, 1,
+        data, 3,
+        pdMS_TO_TICKS(50)
+    );
+
+    *s = bcd2dec(data[0] & 0x7F);
+    *m = bcd2dec(data[1]);
+    *h = bcd2dec(data[2] & 0x3F);
+}
+
+static void add_one_second(uint8_t *h, uint8_t *m, uint8_t *s)
+{
+    (*s)++;
+    if (*s < 60) return;
+
+    *s = 0;
+    (*m)++;
+    if (*m < 60) return;
+
+    *m = 0;
+    (*h)++;
+    if (*h < 24) return;
+
+    *h = 0;
+}
+
+static void ds3231_enable_sqw_1hz(void)
+{
+    uint8_t data[2];
+    data[0] = 0x0E;   // Control register
+    data[1] = 0x00;   // SQW enabled, 1Hz
+
+    i2c_master_write_to_device(
+        I2C_1_PORT,
+        DS3231_ADDR,
+        data,
+        2,
+        pdMS_TO_TICKS(50)
+    );
+}
+
+static void IRAM_ATTR sqw_isr(void *arg)
+{
+    BaseType_t hp_task_woken = pdFALSE;
+
+    xTaskNotifyFromISR(
+        clock_main_task_handle,
+        0,                          // giá trị không quan trọng
+        eNoAction,
+        &hp_task_woken
+    );
+
+    if (hp_task_woken) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static void clock_main_task(void *arg)
+{
+    uint32_t notify;
+    uint8_t h, m, s;
+    uint8_t currentTime[6];
+    memset(currentTime, 0xFF, sizeof(currentTime));
+    while (1) {
+        xTaskNotifyWait(
+            0,
+            UINT32_MAX,
+            &notify,
+            portMAX_DELAY
+        );
+        
+        // Đang ở ~500ms sau sườn lên → sắp sang giây mới
+        ds3231_read_time(&h, &m, &s);
+        add_one_second(&h, &m, &s);
+        ESP_LOGE(TAG, "time: %d:%d:%d",h,m,s);
+
+        uint8_t nextTime[6] = {
+            (uint8_t)(h / 10), (uint8_t)(h % 10),
+            (uint8_t)(m / 10), (uint8_t)(m % 10),
+            (uint8_t)(s / 10), (uint8_t)(s % 10)
+        };
+
+        for (int i = 0; i < 6; i++) {
+            if (currentTime[i] != nextTime[i])
+            {
+                xTaskNotify(
+                    display_task_handles[i],
+                    nextTime[i],
+                    eSetValueWithOverwrite
+                );
+            }
+        }
+        memcpy(currentTime,nextTime,6);
+    }
+}
+
+// ---------------------------------------------------------------------
+//This is for small screen to display dots
+// ---------------------------------------------------------------------
+#define W 64
+#define H 32
+#define PAGE_HEIGHT 8
+#define PAGES (H / PAGE_HEIGHT)
+static inline void set_pixel(uint8_t *buf, int x, int y)
+{
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    int page = y >> 3;
+    int bit  = y & 7;
+    buf[page * W + x] |= (1 << bit);
+}
+
+void make_colon_16px_rot90(uint8_t buf[256])
+{
+    memset(buf, 0, 256);
+
+    const int r = 8;              // bán kính 8px → đường kính 16px
+    const int cy = H / 2;         // giữa theo chiều dọc
+    const int cx1 = 20;           // tâm chấm trái
+    const int cx2 = 44;           // tâm chấm phải
+
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx*dx + dy*dy <= r*r) {
+                set_pixel(buf, cx1 + dx, cy + dy);
+                set_pixel(buf, cx2 + dx, cy + dy);
+            }
+        }
+    }
+}
+static void colon_display_task()
+{
+    ssd1306_t oled_dot_left = {
+        .i2c_port = I2C_NUM_0,
+        .i2c_addr = 0x3C
+    };
+
+    ssd1306_t oled_dot_right = {
+        .i2c_port = I2C_NUM_1,
+        .i2c_addr = 0x3C
+    };
+
+    ssd1306_init(&oled_dot_left);
+    ssd1306_init(&oled_dot_right);
+
+    oledI2CsetBrightness(&oled_dot_left,  10);
+    oledI2CsetBrightness(&oled_dot_right, 10);
+
+    uint8_t buf[256];
+    make_colon_16px_rot90(buf);
+    //memset(buf,0xFF,256);
+
+    ssd1306_send_frame(&oled_dot_left, buf);
+    ssd1306_send_frame(&oled_dot_right, buf);
+}
+
+
+
+
+// ---------------------------------------------------------------------
+//Main region
+// ---------------------------------------------------------------------
 extern "C" void app_main(void) {
     // ---------------------------------------------------------------------
     // PART 1: Hardware Setup
     // ---------------------------------------------------------------------
     
-    vTaskDelay(pdMS_TO_TICKS(500)); //for debug only
+    vTaskDelay(pdMS_TO_TICKS(200)); //for debug only
 
     ESP_LOGI(TAG, "Starting INIT");
 
@@ -403,7 +666,7 @@ extern "C" void app_main(void) {
         .address_bits = 0,
         .dummy_bits = 0,
         .mode = 0, 
-        .clock_speed_hz = 40000000, // 10 MHz clock speed
+        .clock_speed_hz = 10000000, // 10 MHz clock speed
         .spics_io_num = -1, 
         .queue_size = 7, 
     };
@@ -411,6 +674,48 @@ extern "C" void app_main(void) {
     spi_device_handle_t spi_handle;
     ret = spi_bus_add_device(SPI_HOST_ID, &devcfg, &spi_handle);
     if (ret != ESP_OK) { ESP_LOGE(TAG, "Failed to add SPI device."); return; }
+
+    /* I2C BUS INIT*/
+    // channel 1
+    i2c_config_t i2c_1_cfg;
+    memset(&i2c_1_cfg, 0, sizeof(i2c_1_cfg));
+
+    i2c_1_cfg.mode = I2C_MODE_MASTER;
+    i2c_1_cfg.sda_io_num = I2C_1_SDA;
+    i2c_1_cfg.scl_io_num = I2C_1_SCL;
+    i2c_1_cfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    i2c_1_cfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    i2c_1_cfg.master.clk_speed = I2C_1_FREQ;
+
+    i2c_param_config(I2C_1_PORT, &i2c_1_cfg);
+    i2c_driver_install(I2C_1_PORT, I2C_MODE_MASTER, 0, 0, 0);
+
+    //channel 2
+    i2c_config_t i2c_2_cfg;
+    memset(&i2c_2_cfg, 0, sizeof(i2c_2_cfg));
+
+    i2c_2_cfg.mode = I2C_MODE_MASTER;
+    i2c_2_cfg.sda_io_num = I2C_2_SDA;
+    i2c_2_cfg.scl_io_num = I2C_2_SCL;
+    i2c_2_cfg.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    i2c_2_cfg.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    i2c_2_cfg.master.clk_speed = I2C_2_FREQ;
+
+    i2c_param_config(I2C_2_PORT, &i2c_2_cfg);
+    i2c_driver_install(I2C_2_PORT, I2C_MODE_MASTER, 0, 0, 0);
+
+    //SQW GPIO
+    gpio_config_t io_cfg = {
+        .pin_bit_mask = 1ULL << SQW_PIN,
+        .mode = GPIO_MODE_INPUT,
+        .intr_type = GPIO_INTR_POSEDGE
+    };
+    gpio_config(&io_cfg);
+
+    sqw_evt_queue = xQueueCreate(4, sizeof(uint32_t));
+
+    gpio_install_isr_service(0);
+    gpio_isr_handler_add(SQW_PIN, sqw_isr, NULL);
 
     /*GPIO INIT FOR SPI SCREENS*/
     gpio_set_direction((gpio_num_t)OLED_DC_PIN, GPIO_MODE_OUTPUT);
@@ -440,30 +745,41 @@ extern "C" void app_main(void) {
 
     /*INIT THE 6 SCREENS*/
     OLED_SCREENS[OLED_HOUR_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_1);
+    vTaskDelay(pdMS_TO_TICKS(5));
     OLED_SCREENS[OLED_HOUR_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_HOUR_2);
+    vTaskDelay(pdMS_TO_TICKS(5));
     OLED_SCREENS[OLED_MINUTE_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_1);
+    vTaskDelay(pdMS_TO_TICKS(5));
     OLED_SCREENS[OLED_MINUTE_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_MINUTE_2);
+    vTaskDelay(pdMS_TO_TICKS(5));
     OLED_SCREENS[OLED_SECOND_1].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_1);
+    vTaskDelay(pdMS_TO_TICKS(5));
     OLED_SCREENS[OLED_SECOND_2].init(spi_handle,(gpio_num_t)OLED_DC_PIN,(gpio_num_t)OLED_CS_PIN_SECOND_2);
-
+    vTaskDelay(pdMS_TO_TICKS(5));
     /*INIT SPIFFS*/
     init_spiffs();
     //const char *video_file_path = "/spiffs/buffer2.bin";
+    
+    colon_display_task();
 
-    ESP_LOGI(TAG, "OLED Initialization complete.");
+    OLED_SCREENS[OLED_HOUR_1].setBrightness(10);
+    OLED_SCREENS[OLED_HOUR_2].setBrightness(10);
+    OLED_SCREENS[OLED_MINUTE_1].setBrightness(10);
+    OLED_SCREENS[OLED_MINUTE_2].setBrightness(10);
+    OLED_SCREENS[OLED_SECOND_1].setBrightness(10);
+    OLED_SCREENS[OLED_SECOND_2].setBrightness(10);
+
+    ds3231_enable_sqw_1hz();
+
+    ESP_LOGI(TAG, "Initialization complete.");
 
     // ---------------------------------------------------------------------
-    // PART 2: Video Playback Execution
+    // PART 2: Tasks start
     // ---------------------------------------------------------------------
 
-    OLED_SCREENS[OLED_HOUR_1].setBrightness(0);
-    OLED_SCREENS[OLED_HOUR_2].setBrightness(0);
-    OLED_SCREENS[OLED_MINUTE_1].setBrightness(0);
-    OLED_SCREENS[OLED_MINUTE_2].setBrightness(0);
-    OLED_SCREENS[OLED_SECOND_1].setBrightness(0);
-    OLED_SCREENS[OLED_SECOND_2].setBrightness(0);
+    
 
-    // Play the video stream without loading the whole file into RAM
+
     spi_mutex = xSemaphoreCreateMutex();
 
     static int screen_ids[6] = {
@@ -479,6 +795,11 @@ extern "C" void app_main(void) {
         main_clock_render_buffers[i].front = main_clock_render_buffers[i].buf[0];
         main_clock_render_buffers[i].back  = main_clock_render_buffers[i].buf[1];
         main_clock_render_buffers[i].mux   = portMUX_INITIALIZER_UNLOCKED;
+    }
+    for (int i = 0; i < MAX_SCREENS; i++) {
+        snow_render_buffers[i].front = snow_render_buffers[i].buf[0];
+        snow_render_buffers[i].back  = snow_render_buffers[i].buf[1];
+        snow_render_buffers[i].mux   = portMUX_INITIALIZER_UNLOCKED;
     }
 
     xTaskCreate(spi_send_dma_task, "spisenddma1", 4096, NULL, 6, &spi_dma_task_handle);
@@ -496,9 +817,16 @@ extern "C" void app_main(void) {
     xTaskCreate(clock_digit_anim_render_task, "disp4", 4096, &screen_ids[OLED_MINUTE_2], 4, &display_task_handles[3]);
     xTaskCreate(clock_digit_anim_render_task, "disp5", 4096, &screen_ids[OLED_SECOND_1], 4, &display_task_handles[4]);
     xTaskCreate(clock_digit_anim_render_task, "disp6", 4096, &screen_ids[OLED_SECOND_2], 4, &display_task_handles[5]);
+
+    xTaskCreate(snow_render_task, "snow1", 4096, &screen_ids[OLED_HOUR_1], 4, &snow_task_handles[0]);
+    xTaskCreate(snow_render_task, "snow2", 4096, &screen_ids[OLED_HOUR_2], 4, &snow_task_handles[1]);
+    xTaskCreate(snow_render_task, "snow3", 4096, &screen_ids[OLED_MINUTE_1], 4, &snow_task_handles[2]);
+    xTaskCreate(snow_render_task, "snow4", 4096, &screen_ids[OLED_MINUTE_2], 4, &snow_task_handles[3]);
+    xTaskCreate(snow_render_task, "snow5", 4096, &screen_ids[OLED_SECOND_1], 4, &snow_task_handles[4]);
+    xTaskCreate(snow_render_task, "snow6", 4096, &screen_ids[OLED_SECOND_2], 4, &snow_task_handles[5]);
     // ...
 
     xTaskCreate(load_theme, "theme", 8192, NULL, 3, NULL);
-
+    xTaskCreate(clock_main_task, "clock_main_task", 4096, NULL, 10, &clock_main_task_handle);
     
 }
